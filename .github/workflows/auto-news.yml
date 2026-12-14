@@ -1,0 +1,99 @@
+name: Auto Discover Telugu News
+
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+
+jobs:
+  fetch-news:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run AI Telugu News Finder
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 - << 'PY'
+          import hashlib, json, os, re, urllib.request, xml.etree.ElementTree as ET
+
+          PROJECT_ID = "mana-cinema-1da38"
+          GEMINI_KEY = os.environ["GEMINI_API_KEY"]
+          FIRESTORE_BASE = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents/news_items"
+
+          FEEDS = [
+              ("Movie News", "https://news.google.com/rss/search?q=Tollywood+OR+Telugu+movie+OTT+release&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("Anime News", "https://news.google.com/rss/search?q=Anime+Telugu+dub+OR+Crunchyroll+India&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("OTT News", "https://news.google.com/rss/search?q=Netflix+Prime+Video+Telugu+release&hl=en-IN&gl=IN&ceid=IN:en"),
+          ]
+
+          def call_gemini(title, source, pub_date, default_cat):
+              prompt = f"""You are a Telugu entertainment editor for Mana Cinema.
+          Based ONLY on this real headline, return valid JSON with keys:
+          headline (attractive natural Telugu headline, no clickbait),
+          summaryTe (20 to 30 words in simple natural Telugu),
+          movieName (short title or topic),
+          category (one of: Movie News, Trailer and Teaser Updates, OTT News, Web Series News, Anime News, Pre-release Events, Entertainment Industry News; default {default_cat}),
+          dubStatus (Telugu Available, Telugu Announced, or Telugu Not Confirmed - only mark Available/Announced if clearly stated, else Telugu Not Confirmed).
+
+          Headline: {title}
+          Source: {source}
+          Date: {pub_date}
+          Return ONLY raw JSON."""
+              url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_KEY}"
+              body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+              req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  res = json.loads(r.read().decode())
+              txt = res["candidates"][0]["content"]["parts"][0]["text"]
+              txt = re.sub(r"^```json|```$", "", txt.strip(), flags=re.MULTILINE).strip()
+              return json.loads(txt)
+
+          def save_to_firestore(doc_id, item):
+              url = f"{FIRESTORE_BASE}?documentId={doc_id}"
+              fields = {k: {"stringValue": str(v)} for k, v in item.items()}
+              req = urllib.request.Request(url, data=json.dumps({"fields": fields}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      print("Saved pending:", doc_id)
+              except urllib.error.HTTPError as e:
+                  if e.code == 409:
+                      print("Already exists, skipping:", doc_id)
+                  else:
+                      print("Firestore error:", e.code, e.read().decode())
+
+          count = 0
+          for cat, feed_url in FEEDS:
+              try:
+                  req = urllib.request.Request(feed_url, headers={"User-Agent": "Mozilla/5.0"})
+                  xml_data = urllib.request.urlopen(req, timeout=15).read()
+                  root = ET.fromstring(xml_data)
+                  for entry in root.findall(".//item")[:2]:
+                      title = entry.findtext("title", "")
+                      link = entry.findtext("link", "")
+                      pub = entry.findtext("pubDate", "")[:16]
+                      src = entry.findtext("source", "Google News")
+                      if not title or not link:
+                          continue
+                      doc_id = "auto-" + hashlib.md5(link.encode()).hexdigest()[:12]
+                      ai = call_gemini(title, src, pub, cat)
+                      save_to_firestore(doc_id, {
+                          "id": doc_id,
+                          "status": "pending",
+                          "category": ai.get("category", cat),
+                          "movieName": ai.get("movieName", title[:40]),
+                          "headline": ai.get("headline", title),
+                          "summaryTe": ai.get("summaryTe", title),
+                          "date": pub or "Recent",
+                          "sourceName": src,
+                          "sourceUrl": link,
+                          "imdb": "Not available",
+                          "rtCritics": "Not available",
+                          "rtAudience": "Not available",
+                          "dubStatus": ai.get("dubStatus", "Telugu Not Confirmed"),
+                      })
+                      count += 1
+              except Exception as ex:
+                  print("Feed error:", ex)
+          print("Total processed:", count)
+          PY
+          
