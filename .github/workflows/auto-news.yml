@@ -9,91 +9,133 @@ jobs:
   fetch-news:
     runs-on: ubuntu-latest
     steps:
-      - name: Run AI Telugu News Finder
+      - name: Sync Real TMDB Catalog & AI Telugu News
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: |
           python3 - << 'PY'
-          import hashlib, json, os, re, urllib.request, xml.etree.ElementTree as ET
+          import hashlib, json, os, re, urllib.parse, urllib.request, xml.etree.ElementTree as ET
 
           PROJECT_ID = "mana-cinema-1da38"
           GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-          FIRESTORE_BASE = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents/news_items"
+          TMDB_KEY = os.environ["TMDB_API_KEY"]
+          BASE_FS = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/"
 
-          FEEDS = [
-              ("Movie News", "https://news.google.com/rss/search?q=Tollywood+OR+Telugu+movie+OTT+release&hl=en-IN&gl=IN&ceid=IN:en"),
-              ("Anime News", "https://news.google.com/rss/search?q=Anime+Telugu+dub+OR+Crunchyroll+India&hl=en-IN&gl=IN&ceid=IN:en"),
-              ("OTT News", "https://news.google.com/rss/search?q=Netflix+Prime+Video+Telugu+release&hl=en-IN&gl=IN&ceid=IN:en"),
-          ]
+          def fs_value(v):
+              if isinstance(v, list):
+                  return {"arrayValue": {"values": [{"stringValue": str(x)} for x in v]}}
+              return {"stringValue": str(v)}
 
-          def call_gemini(title, source, pub_date, default_cat):
-              prompt = f"""You are a Telugu entertainment editor for Mana Cinema.
-          Based ONLY on this real headline, return valid JSON with keys:
-          headline (attractive natural Telugu headline, no clickbait),
-          summaryTe (20 to 30 words in simple natural Telugu),
-          movieName (short title or topic),
-          category (one of: Movie News, Trailer and Teaser Updates, OTT News, Web Series News, Anime News, Pre-release Events, Entertainment Industry News; default {default_cat}),
-          dubStatus (Telugu Available, Telugu Announced, or Telugu Not Confirmed - only mark Available/Announced if clearly stated, else Telugu Not Confirmed).
-
-          Headline: {title}
-          Source: {source}
-          Date: {pub_date}
-          Return ONLY raw JSON."""
-              url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_KEY}"
-              body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
-              req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-              with urllib.request.urlopen(req, timeout=25) as r:
-                  res = json.loads(r.read().decode())
-              txt = res["candidates"][0]["content"]["parts"][0]["text"]
-              txt = re.sub(r"^```json|```$", "", txt.strip(), flags=re.MULTILINE).strip()
-              return json.loads(txt)
-
-          def save_to_firestore(doc_id, item):
-              url = f"{FIRESTORE_BASE}?documentId={doc_id}"
-              fields = {k: {"stringValue": str(v)} for k, v in item.items()}
+          def save_doc(collection, doc_id, item):
+              url = BASE_FS + collection + "?documentId=" + doc_id
+              fields = {k: fs_value(v) for k, v in item.items()}
               req = urllib.request.Request(url, data=json.dumps({"fields": fields}).encode(), headers={"Content-Type": "application/json"}, method="POST")
               try:
-                  with urllib.request.urlopen(req, timeout=15) as r:
-                      print("Saved pending:", doc_id)
-              except urllib.error.HTTPError as e:
-                  if e.code == 409:
-                      print("Already exists, skipping:", doc_id)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      print("Saved:", collection, doc_id)
+              except urllib.error.HTTPError as err:
+                  if err.code == 409:
+                      print("Exists:", collection, doc_id)
                   else:
-                      print("Firestore error:", e.code, e.read().decode())
+                      print("FS error:", err.code)
 
-          count = 0
+          def tmdb_get(endpoint):
+              sep = "&" if "?" in endpoint else "?"
+              url = "https://api.themoviedb.org/3/" + endpoint + sep + "api_key=" + TMDB_KEY
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  return json.loads(resp.read().decode())
+
+          tmdb_feeds = [
+              ("trending/movie/week?region=IN", "film", ["hero", "trending", "ott"], "Released"),
+              ("movie/upcoming?region=IN", "film", ["coming-soon", "theatre"], "Coming Soon"),
+              ("tv/popular?region=IN", "series", ["series-anime", "ott"], "Released"),
+              ("discover/tv?with_genres=16&sort_by=popularity.desc", "series", ["series-anime", "recent"], "Released"),
+          ]
+          for ep, mtype, secs, st in tmdb_feeds:
+              try:
+                  data = tmdb_get(ep)
+                  for r in data.get("results", [])[:5]:
+                      if not r.get("poster_path"):
+                          continue
+                      tid = "tmdb-" + mtype + "-" + str(r["id"])
+                      title = r.get("title") or r.get("name") or "Untitled"
+                      lang = r.get("original_language", "en").upper()
+                      poster = "https://image.tmdb.org/t/p/w500" + r["poster_path"]
+                      banner = "https://image.tmdb.org/t/p/w780" + (r.get("backdrop_path") or r["poster_path"])
+                      vote = r.get("vote_average")
+                      imdb_str = f"{vote:.1f}/10 (TMDB)" if vote else "Not available"
+                      save_doc("catalog_items", tid, {
+                          "id": tid, "title": title, "type": mtype,
+                          "subType": "Anime" if "with_genres=16" in ep else ("Web Series" if mtype == "series" else ""),
+                          "industry": "Tollywood" if lang == "TE" else ("Bollywood" if lang == "HI" else ("Anime" if "with_genres=16" in ep else "Hollywood")),
+                          "releaseType": "Theatre" if st == "Coming Soon" else "OTT",
+                          "status": st,
+                          "language": "Telugu" if lang == "TE" else ("Hindi" if lang == "HI" else lang),
+                          "genre": "Entertainment",
+                          "releaseDate": r.get("release_date") or r.get("first_air_date") or "TBA",
+                          "runtime": "Not available", "director": "TMDB Verified", "cast": "See full credits on TMDB",
+                          "ott": "Check OTT / Theatres", "imdb": imdb_str, "rtCritics": "Not available", "rtAudience": "Not available",
+                          "dubStatus": "Telugu Available" if lang == "TE" else "Telugu Not Confirmed",
+                          "trailerUrl": "https://www.youtube.com/results?search_query=" + urllib.parse.quote(title + " trailer"),
+                          "poster": poster, "banner": banner,
+                          "sections": secs + (["top-rated"] if vote and vote >= 7.0 else []),
+                          "synopsis": r.get("overview") or "Official synopsis on TMDB."
+                      })
+              except Exception as ex:
+                  print("TMDB feed err:", ex)
+
+          FEEDS = [
+              ("Movie News", "https://news.google.com/rss/search?q=site:123telugu.com+OR+site:gulte.com+OR+Tollywood+movie&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("Movie News", "https://news.google.com/rss/search?q=Kollywood+OR+Tamil+movie+release+OR+trailer&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("Movie News", "https://news.google.com/rss/search?q=Bollywood+movie+release+OR+trailer&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("Movie News", "https://news.google.com/rss/search?q=Hollywood+movie+release+OR+trailer+India&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("OTT News", "https://news.google.com/rss/search?q=Netflix+OR+Prime+Video+OR+Aha+Telugu+OTT+release&hl=en-IN&gl=IN&ceid=IN:en"),
+              ("Anime News", "https://news.google.com/rss/search?q=Anime+Telugu+dub+OR+Crunchyroll+India&hl=en-IN&gl=IN&ceid=IN:en"),
+          ]
           for cat, feed_url in FEEDS:
               try:
                   req = urllib.request.Request(feed_url, headers={"User-Agent": "Mozilla/5.0"})
-                  xml_data = urllib.request.urlopen(req, timeout=15).read()
-                  root = ET.fromstring(xml_data)
-                  for entry in root.findall(".//item")[:2]:
+                  root = ET.fromstring(urllib.request.urlopen(req, timeout=15).read())
+                  for entry in root.findall(".//item")[:1]:
                       title = entry.findtext("title", "")
                       link = entry.findtext("link", "")
                       pub = entry.findtext("pubDate", "")[:16]
                       src = entry.findtext("source", "Google News")
                       if not title or not link:
                           continue
-                      doc_id = "auto-" + hashlib.md5(link.encode()).hexdigest()[:12]
-                      ai = call_gemini(title, src, pub, cat)
-                      save_to_firestore(doc_id, {
-                          "id": doc_id,
-                          "status": "pending",
-                          "category": ai.get("category", cat),
-                          "movieName": ai.get("movieName", title[:40]),
-                          "headline": ai.get("headline", title),
-                          "summaryTe": ai.get("summaryTe", title),
-                          "date": pub or "Recent",
-                          "sourceName": src,
-                          "sourceUrl": link,
-                          "imdb": "Not available",
-                          "rtCritics": "Not available",
-                          "rtAudience": "Not available",
+                      doc_id = "tmdb-" + hashlib.md5(link.encode()).hexdigest()[:12]
+                      prompt = (
+                          "You are a Telugu entertainment editor. Return raw JSON with keys: "
+                          "headline (natural Telugu), summaryTe (20-30 words simple Telugu), "
+                          "movieName (short English title for TMDB search), category (" + cat + "), "
+                          "dubStatus (Telugu Available / Telugu Announced / Telugu Not Confirmed).\n"
+                          "Headline: " + title
+                      )
+                      g_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + GEMINI_KEY
+                      g_req = urllib.request.Request(g_url, data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode(), headers={"Content-Type": "application/json"})
+                      res = json.loads(urllib.request.urlopen(g_req, timeout=25).read().decode())
+                      txt = re.sub(r"^```json|```$", "", res["candidates"][0]["content"]["parts"][0]["text"].strip(), flags=re.MULTILINE).strip()
+                      ai = json.loads(txt)
+                      mname = ai.get("movieName", title[:40])
+                      posters = []
+                      try:
+                          tdata = tmdb_get("search/multi?query=" + urllib.parse.quote(mname))
+                          for tr in tdata.get("results", [])[:3]:
+                              if tr.get("poster_path"):
+                                  posters.append("https://image.tmdb.org/t/p/w500" + tr["poster_path"])
+                      except Exception:
+                          pass
+                      save_doc("news_items", doc_id, {
+                          "id": doc_id, "status": "pending",
+                          "category": ai.get("category", cat), "movieName": mname,
+                          "headline": ai.get("headline", title), "summaryTe": ai.get("summaryTe", title),
+                          "date": pub or "Recent", "sourceName": src, "sourceUrl": link,
+                          "imdb": "Not available", "rtCritics": "Not available", "rtAudience": "Not available",
                           "dubStatus": ai.get("dubStatus", "Telugu Not Confirmed"),
+                          "poster": posters[0] if posters else "", "imageOptions": posters
                       })
-                      count += 1
               except Exception as ex:
-                  print("Feed error:", ex)
-          print("Total processed:", count)
+                  print("News err:", ex)
           PY
           
